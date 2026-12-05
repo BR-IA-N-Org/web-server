@@ -16,15 +16,15 @@ function renderLogin(message = "") {
   const app = document.getElementById("app");
   app.innerHTML = `
     <div class="login-wrap">
-      <form class="login-card" id="login-form">
-        <div class="brand">${brandLogo(30)}<span>Concilium</span></div>
-        <p class="muted">${t("login.intro")}</p>
-        <label class="form-label" for="login-user">${t("login.username")}</label>
-        <input class="input" id="login-user" type="text" autocomplete="username" required />
-        <label class="form-label" for="login-pass">${t("login.password")}</label>
-        <input class="input" id="login-pass" type="password" autocomplete="current-password" required />
+      <form class="login-card login-min" id="login-form">
+        <div class="login-mark">${brandLogo(34)}</div>
+        <h1 class="login-title">Concilium</h1>
+        <label class="sr-only" for="login-user">${t("login.username")}</label>
+        <input class="input" id="login-user" type="text" autocomplete="username" placeholder="${t("login.username")}" required />
+        <label class="sr-only" for="login-pass">${t("login.password")}</label>
+        <input class="input" id="login-pass" type="password" autocomplete="current-password" placeholder="${t("login.password")}" required />
         <div class="form-error ${message ? "" : "hidden"}" id="login-error"></div>
-        <button class="btn primary" type="submit">${icon("log-in")}<span>${t("login.submit")}</span></button>
+        <button class="btn primary login-submit" type="submit">${t("login.submit")}</button>
       </form>
     </div>`;
   loadIcons(app);
@@ -57,8 +57,11 @@ function renderMfaStep(mfaToken, enter) {
   // o cartão do login é um <form>: o passo do código entra num cartão novo no lugar dele
   // (form dentro de form é descartado pelo parser e o envio cairia no form da senha)
   const card = document.createElement("div");
-  card.className = "login-card";
-  card.innerHTML = `<div class="brand">${brandLogo(30)}<span>Concilium</span></div>${mfaStepHtml()}`;
+  card.className = "login-card login-min login-mfa";
+  card.innerHTML = `
+    <div class="login-mark">${brandLogo(34)}</div>
+    <h1 class="login-title">${t("mfa.loginTitle")}</h1>
+    ${mfaStepHtml()}`;
   document.getElementById("login-form").replaceWith(card);
   bindMfaStep(card, {
     mfaToken,
@@ -66,6 +69,7 @@ function renderMfaStep(mfaToken, enter) {
     onDone: enter,
     onBack: renderLogin,
   });
+  card.querySelector("#mfa-code")?.focus();
 }
 
 // alterações pendentes ao fechar a aba: só persiste o rascunho local (store = localStorage).

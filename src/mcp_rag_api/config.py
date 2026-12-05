@@ -1,4 +1,3 @@
-import os
 import shutil
 from functools import lru_cache
 from importlib.resources import files
@@ -8,6 +7,8 @@ from urllib.parse import urlparse
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from .auth_guard import check_bind_host
 
 # Dimensão fixa do vetor no schema (migrations/001_init.sql, embutida no pacote). Todos os
 # provedores são configurados para ela.
@@ -37,6 +38,9 @@ class Settings(BaseSettings):
     hf_api_key: str = ""
     # huggingface: URL do endpoint feature-extraction (vazio = derivada do EMBEDDING_MODEL)
     embedding_api_url: str = ""
+    # huggingface: reserva usada quando EMBEDDING_API_URL (um servidor próprio) falha; exige a chave dela
+    embedding_fallback_url: str = ""
+    embedding_fallback_key: str = ""
     # textos por requisição ao provedor (0 = padrão de cada provedor)
     embedding_batch_size: int = 0
 
@@ -52,6 +56,27 @@ class Settings(BaseSettings):
 
     chunk_words: int = 450
     chunk_overlap_words: int = 60
+
+    # Respostas enxutas para agentes (plan-web-33). snippet: um resultado por documento com trecho
+    # curto; full: os trechos inteiros (formato antigo — rollback sem deploy de código).
+    search_default_detail: Literal["snippet", "full"] = "snippet"
+    search_snippet_words: int = Field(default=120, ge=20, le=1000)
+    # get_document no MCP: acima disso (tokens estimados) e sem section/max_tokens, devolve o
+    # outline e a dica em vez do texto inteiro. 0 desliga.
+    doc_full_max_tokens: int = Field(default=6000, ge=0)
+    # Medidor de economia de tokens no Painel (plan-web-35): só contadores diários, sem conteúdo.
+    token_meter_enabled: bool = True
+    # Resumo do projeto no início da sessão (plan-web-34): teto do texto da nota de resumo.
+    brief_max_tokens: int = Field(default=800, ge=50)
+    # Quadros (plan-web-37a): posse de um cartão por uma sessão, renovada a cada atualização dela.
+    card_lease_minutes: int = Field(default=120, ge=5, le=24 * 60)
+    # Integrações dos quadros (plan-web-37d): chave para cifrar as credenciais (Trello, Notion) no banco.
+    # Sem ela, conectar uma integração é recusado (credencial nunca fica em texto puro).
+    integrations_encryption_key: str = ""
+    # Intervalo do worker que envia a fila de espelho (segundos).
+    sync_interval_seconds: int = Field(default=5, ge=1, le=300)
+    # Base da API do Trello (troca só em teste local, apontando para um Trello falso).
+    trello_api_url: str = "https://api.trello.com/1"
 
     duplicate_threshold: float = 0.92
     memory_duplicate_threshold: float = 0.90
@@ -165,17 +190,15 @@ def check_config() -> list[str]:
     env_name, key = required_key.get(s.embedding_provider, ("", ""))
     if env_name and not key:
         raise RuntimeError(f"EMBEDDING_PROVIDER={s.embedding_provider} exige {env_name}: defina a variável no .env")
+    if s.embedding_fallback_url and not s.embedding_fallback_key:
+        raise RuntimeError("EMBEDDING_FALLBACK_URL exige EMBEDDING_FALLBACK_KEY: defina a variável no .env")
     if s.ocr_provider == "openai" and not (s.ocr_api_key or s.openai_api_key):
         raise RuntimeError("OCR_PROVIDER=openai exige OCR_API_KEY ou OPENAI_API_KEY: defina a variável no .env")
     public = urlparse(s.public_url).hostname not in LOCAL_HOSTS
     # KB_BIND_HOST é gravado pelo `serve` e pelo CMD do Dockerfile: PUBLIC_URL local não garante
     # que o processo só escute em loopback (o padrão é 0.0.0.0, ou seja, a rede inteira)
-    bind_host = os.environ.get("KB_BIND_HOST", "").strip()
-    if s.kb_auth_disabled and bind_host and bind_host not in LOCAL_HOSTS:
-        raise RuntimeError(
-            f"KB_AUTH_DISABLED=true só é aceito escutando em loopback; o servidor está em {bind_host}. "
-            "Use --host 127.0.0.1 (ou desligue KB_AUTH_DISABLED)."
-        )
+    # vazio também recusa (uvicorn direto, sem declarar o host); o AuthDisabledGuard confere o socket
+    check_bind_host(s.kb_auth_disabled)
     if s.kb_auth_disabled and public:
         # auth desligada com URL pública = API e MCP abertos como admin para a internet
         raise RuntimeError(

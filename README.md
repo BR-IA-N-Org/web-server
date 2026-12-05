@@ -36,6 +36,8 @@ Tools like **Obsidian**, **Notion** and **Logseq** are great for people. AI agen
 
 Agents also get a home: a profile (system prompt), persistent memory, session summaries and tasks, all stored in the database. A brand-new chat loads that context and **picks up where the last one left off**.
 
+What Concilium gives you is **the right context**, not a smaller bill. In our own test (five real questions about this project, Claude Code with and without Concilium), connecting it added about 1,200 tokens per session and ~9% to the cost. In exchange, the agent followed the current deploy procedure, while the agent without it read an outdated `AGENTS.md` and got it wrong. When the answer is in the code, reading the file works just as well; Concilium pays off for what the code doesn't say: decisions, history, procedures, the work in progress.
+
 ## Features
 
 **📝 Team notes workspace**
@@ -47,19 +49,22 @@ Agents also get a home: a profile (system prompt), persistent memory, session su
 
 **🔎 Real RAG for agents**
 - Hybrid search (**semantic + full-text**) on PostgreSQL + pgvector
+- **Token-lean answers**: one short snippet per document by default (~65% fewer tokens per search than returning whole chunks), and big documents are read by section (`outline`, `section`, `max_tokens`) instead of all at once
 - Automatic chunking, document versioning and **duplicate warnings** before insert
 - Upsert by external id, so you can sync from a CRM, a docs site or any other system
 
 **🤖 Agent registry with memory**
 - Agent profiles with system prompts, scopes and the collections each agent may access
 - Persistent memories, session summaries and tasks: `load_agent` restores everything in a new chat
-- Human-in-the-loop governance: agents **propose** profile changes, people approve them, and autonomy is opt-in per agent
+- Human-in-the-loop governance: agents **propose** profile changes, people approve them, and opt-in autonomy only covers simple number/yes-no setting tweaks (instructions and descriptions always need a human)
 
 **🕸️ Knowledge graph**
 - Interactive graph of explicit links and semantic-similarity edges
 - Filter by collection, similarity threshold or document/chunk level, and connect documents by clicking
 
 **🔐 Built for teams**
+- **Real session spend** on the overview: the Claude Code plugin reports each session's actual token usage (counters only, never prompts or code), per project and per board card, with sessions with and without Concilium side by side
+- **Context meter**: per project and per agent, how much text agents received compared with the whole documents behind those answers (an estimate, labeled as such; only daily counters are stored)
 - Dashboard with usage metrics, a RAG search tester, scoped API keys and user roles (viewer, editor, admin)
 - Light and dark themes, with the interface in **English, Portuguese and Spanish**
 - An audit log of every write, plus a REST API with interactive OpenAPI docs
@@ -168,6 +173,33 @@ Then just talk to Claude:
 >
 > Register a support agent that only uses the "handbook" collection and never promises refunds without checking the policy.
 
+## Use less context across projects
+
+Working on several projects? Don't load a big `AGENTS.md` into every chat. Keep one short note per top-level folder as the **project brief**, and the [Claude Code plugin](integrations/claude-code/README.md) injects only that brief (~800 tokens at most) when a session starts, based on the repository you are in:
+
+```text
+/plugin marketplace add concilium-mcp/web-server
+/plugin install concilium@concilium
+/concilium-init
+```
+
+| Command | What it does |
+|---|---|
+| `/concilium-init` | Connects the repository to a Concilium project: writes `.concilium.json` (no secrets) and offers a minimal `CLAUDE.md`. If the project has no brief yet, offers to run `/concilium-brief`. |
+| `/concilium-brief` | Drafts the brief from the repository (README, `CLAUDE.md`/`AGENTS.md`, folder layout, recent commits) and the notes you already have, shows it to you and saves it only after you approve. Run it again when the project changes: it refreshes the same note. |
+
+Who writes the brief? You decide: let `/concilium-brief` draft it for your approval, or write the note yourself and mark it with the pin button (**Use as project brief**).
+
+Everything else comes on demand: `search_knowledge` returns one short snippet per document, and `get_document` reads big documents by section. Clients without hooks can call the `get_project_brief` tool, and `load_agent` already includes the brief of the agent's project. Coding agents can also connect to `/mcp?tools=dev`, a short list of the 23 tools they use day to day. The overview shows the real token spend of each session.
+
+## Boards for agents working in parallel
+
+Each folder can hold **Kanban boards** (one per project), with columns you name yourself. Agents break the work into cards with a checklist, **claim** a card for their session (a 2-hour lease renewed on every update, so two sessions never work on the same card), record the worktree, branch, merge request and CI status, tick the checklist and move the card to review or done. A session that stops halfway releases the card with the next step, and the next session picks it up from there. The Claude Code plugin shows your cards for the current repository when a session starts.
+
+Every change is written to an **append-only audit log** (who, from which client and session, when, and what changed, before → after), readable through the `board_log` tool. Tools: `list_boards`, `get_board`, `create_board`, `my_work`, `create_card`, `start_card`, `update_card`, `check_item`, `log_card`, `release_card`, `submit_card`, `finish_card`, `search_cards` and more; REST under `/boards` and `/cards`.
+
+Already on Trello? Connect it under **Integrations** to import a board (columns, labels, due dates and checklists) and mirror card changes back to Trello.
+
 ## How it works
 
 ```mermaid
@@ -201,10 +233,13 @@ Prompts: `design_agent`, `start_as_agent`, `answer_with_sources`, `save_learning
 Yes, for teams. You get folders, Markdown, `[[wikilinks]]`, backlinks and a graph view in the browser. Every note is also searchable by AI agents through MCP, with semantic search, versioning and access control. It doesn't replace a personal offline vault; it's a shared knowledge base for people and agents.
 
 **Can it replace Notion as our team wiki?**
-For knowledge that agents need to use, it can: customer profiles, playbooks, runbooks, product docs. Concilium focuses on notes, search and agents rather than databases, kanban boards or real-time co-editing.
+For knowledge that agents need to use, it can: customer profiles, playbooks, runbooks, product docs. Concilium focuses on notes, search, agents and the boards agents work on, rather than databases or real-time co-editing.
 
 **Can I import my Obsidian vault, PDFs or Word documents?**
 Yes. In the dashboard, **Notes → Import** takes either a zipped Obsidian vault (folders become collections, `[[wikilinks]]` are kept) or loose PDF, `.docx`, Markdown and text files sent to a folder of your choice. Integrations can use `POST /documents/upload` for files or `PUT /documents/upsert` for text. Scanned PDFs are read with OCR (`OCR_PROVIDER`).
+
+**Does Concilium reduce token usage?**
+Not by itself, and we measure it instead of promising it. Connecting the MCP server adds a small fixed cost (about 1,200 tokens per Claude Code session with `?tools=dev`), and answers stay short: one snippet per search, big documents by section, a project brief of ~800 tokens instead of a large `AGENTS.md`. What you gain is accuracy and continuity: agents use the current decisions and procedures and pick up the work where the last session stopped. The dashboard shows the real spend so you can check it on your own projects.
 
 **Does it work with ChatGPT, Cursor or other LLM tools?**
 Any client that speaks the **Model Context Protocol** can connect. Everything else can use the REST API. Embeddings are independent of the chat model.
@@ -217,6 +252,10 @@ Concilium is self-hosted: notes, vectors and agent memories live in your own Pos
 
 **Which embedding models are supported?**
 Voyage AI (`voyage-3.5`), OpenAI (`text-embedding-3-small`), Hugging Face Inference (`BAAI/bge-m3`) and local `BAAI/bge-m3` via sentence-transformers. All of them use 1024 dimensions.
+
+## Security
+
+Found a vulnerability? Please report it privately — see [SECURITY.md](SECURITY.md).
 
 ## License
 
