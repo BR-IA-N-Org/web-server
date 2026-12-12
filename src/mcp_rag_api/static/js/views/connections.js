@@ -2,9 +2,10 @@
 import { api } from "../api.js";
 import { t } from "../i18n.js";
 import { icon, loadIcons } from "../icons.js";
-import { escHtml, fmtDate, fmtAgo, uiConfirm, uiError } from "../ui.js";
+import { escHtml, fmtDate, fmtAgo, uiConfirm, uiError, showLoadError } from "../ui.js";
 import { state } from "../state.js";
 import { accessChips } from "../access.js";
+import { clientsHtml, bindClients } from "../ai-clients.js";
 
 // endereço do conector MCP com botão de copiar (plan-web-36)
 const connectUrlHtml = () => `
@@ -44,8 +45,8 @@ async function renderConnectionsList() {
   let grants;
   try {
     grants = await api.get("/oauth/grants", all ? { all: "true" } : undefined);
-  } catch {
-    body.innerHTML = `<div class="results-empty">${t("connections.loadFailed")}</div>`;
+  } catch (err) {
+    showLoadError(body, { title: t("connections.loadFailed"), err, retry: () => renderConnectionsList() });
     return;
   }
   body.innerHTML = `
@@ -70,8 +71,19 @@ async function renderConnectionsList() {
                ${connectUrlHtml()}
              </div>`
       }
+      <section class="connect-ai">
+        <h2 class="section-title">${t("connections.addTitle")}</h2>
+        ${clientsHtml()}
+      </section>
     </div>`;
   await loadIcons(body);
+  // o mesmo catálogo do assistente /setup; login pelo navegador só com https público e PUBLIC_URL certo
+  const status = await fetch("/setup/api/status").then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  bindClients(body.querySelector(".connect-ai"), {
+    origin: location.origin,
+    oauth: Boolean(status?.oauth && status.public_url === location.origin),
+    canMakeKey: isAdmin,
+  });
   body.querySelector("[data-copy-url]")?.addEventListener("click", async (e) => {
     const btn = e.currentTarget;
     await navigator.clipboard.writeText(`${location.origin}/mcp`);

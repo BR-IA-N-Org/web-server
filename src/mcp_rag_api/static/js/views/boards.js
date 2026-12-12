@@ -5,8 +5,8 @@
 import { api } from "../api.js";
 import { t } from "../i18n.js";
 import { icon, loadIcons } from "../icons.js";
-import { escHtml, fmtDate, fmtAgo, modalShell, bindModal, uiConfirm, uiError, helpTip } from "../ui.js";
-import { state } from "../state.js";
+import { escHtml, fmtDate, fmtAgo, modalShell, bindModal, uiConfirm, uiError, helpTip, showLoadError } from "../ui.js";
+import { state, store } from "../state.js";
 import { emit } from "../events.js";
 import { agentAvatar } from "../agent-avatar.js";
 
@@ -18,6 +18,8 @@ const view = {
   board: null,
   tab: "board", // board | logs
   loc: "", // filtro da lista: "" = todas | "<coleção>" | "<coleção>/<caminho>"
+  layout: store.get("concilium.boards-layout") === "grid" ? "grid" : "list", // list (tabela) | grid (quadrados)
+  sort: { key: "name", dir: 1 }, // ordem da tabela
   timer: null,
   dragging: false,
   log: { card_id: "", actor: "", kind: "", since: "", until: "", events: [], next: null },
@@ -62,6 +64,11 @@ async function renderBoardList(main) {
       <div class="boards-toolbar">
         <select class="input boards-loc" id="boards-loc" aria-label="${t("boards.where")}"></select>
         <span class="grow"></span>
+        <label class="boards-layout"><span id="boards-layout-icon"></span>
+          <select id="boards-layout" aria-label="${t("boards.layout")}">
+            <option value="list">${t("boards.layout.list")}</option>
+            <option value="grid">${t("boards.layout.grid")}</option>
+          </select></label>
         ${canEdit() ? `<button class="btn hidden" id="board-import">${icon("download", 14)}<span>${t("boards.importTrello")}</span></button>` : ""}
         ${canEdit() ? `<button class="btn primary" id="board-new">${icon("plus")}<span>${t("boards.new")}</span></button>` : ""}
       </div>
@@ -73,7 +80,8 @@ async function renderBoardList(main) {
   try {
     all = await api.get("/boards");
   } catch (err) {
-    document.getElementById("boards-list").innerHTML = `<div class="form-error">${escHtml(err.detail || err.message)}</div>`;
+    main.querySelector(".boards-toolbar").classList.add("hidden"); // sem quadros, filtro e "Novo quadro" não servem
+    showLoadError(document.getElementById("boards-list"), { title: t("boards.loadFailed"), err, retry: () => renderBoardList(main) });
     return;
   }
   const tree = await api.get("/folders").catch(() => ({ collections: [], folders: [] }));
@@ -96,30 +104,38 @@ async function renderBoardList(main) {
       loadIcons(box);
       return;
     }
-    const groups = new Map();
-    for (const b of list) {
-      const k = locOf(b);
-      if (!groups.has(k)) groups.set(k, []);
-      groups.get(k).push(b);
-    }
-    box.innerHTML = [...groups.entries()]
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(
-        ([loc, bs]) => `
-        <div class="boards-group">
-          <div class="boards-group-head">${icon("folder", 14)}<span>${escHtml(loc.replaceAll("/", " › "))}</span></div>
-          ${bs.map(boardRow).join("")}
-        </div>`,
-      )
-      .join("");
+    box.innerHTML = view.layout === "grid" ? boardGrid(list) : boardTable(list);
     loadIcons(box);
   };
+  const layoutSel = document.getElementById("boards-layout");
+  const paintLayoutIcon = () => {
+    const slot = document.getElementById("boards-layout-icon");
+    slot.innerHTML = icon(view.layout === "grid" ? "layout-grid" : "list", 15);
+    loadIcons(slot);
+  };
+  layoutSel.value = view.layout;
+  paintLayoutIcon();
   paint();
   sel.addEventListener("change", () => {
     view.loc = sel.value;
     paint();
   });
+  layoutSel.addEventListener("change", () => {
+    view.layout = layoutSel.value;
+    store.set("concilium.boards-layout", view.layout);
+    paintLayoutIcon();
+    paint();
+  });
   document.getElementById("boards-list").addEventListener("click", (e) => {
+    const head = e.target.closest("[data-sort]");
+    if (head) {
+      const key = head.dataset.sort;
+      // nome e pasta começam em A–Z; "atualizado" começa no mais recente
+      view.sort = { key, dir: view.sort.key === key ? -view.sort.dir : key === "updated" ? -1 : 1 };
+      paint();
+      document.querySelector(`[data-sort="${key}"]`)?.focus();
+      return;
+    }
     const row = e.target.closest("[data-board]");
     if (row) openBoard(row.dataset.board);
   });
@@ -133,21 +149,58 @@ async function renderBoardList(main) {
   }
 }
 
-function boardRow(b) {
+const locLabel = (b) => escHtml(locOf(b).replaceAll("/", " › "));
+
+function boardStats(b) {
   const stat = (n, key, cls = "") => (n ? `<span class="kb-stat ${cls}">${n} ${t(`boards.stat.${key}`, { count: n })}</span>` : "");
-  return `
-    <button class="board-row" data-board="${b.id}">
-      <span class="board-row-icon">${icon("square-kanban", 16)}</span>
-      <span class="grow">
-        <span class="board-row-name">${escHtml(b.name)}</span>
-        ${b.description ? `<span class="board-row-desc">${escHtml(b.description)}</span>` : ""}
-      </span>
-      <span class="board-row-stats">
-        ${stat(b.open, "open")}${stat(b.doing, "doing", "doing")}${stat(b.review, "review")}${stat(b.blocked, "blocked", "danger")}${stat(b.overdue, "overdue", "danger")}
-        ${!b.open ? `<span class="kb-stat">${t("boards.stat.none")}</span>` : ""}
-      </span>
-      <span class="muted board-row-when">${fmtAgo(b.updated_at)}</span>
+  return `<span class="board-stats">
+    ${stat(b.open, "open")}${stat(b.doing, "doing", "doing")}${stat(b.review, "review")}${stat(b.blocked, "blocked", "danger")}${stat(b.overdue, "overdue", "danger")}
+    ${!b.open ? `<span class="kb-stat">${t("boards.stat.none")}</span>` : ""}
+  </span>`;
+}
+
+const SORTS = {
+  name: (a, b) => a.name.localeCompare(b.name),
+  folder: (a, b) => locOf(a).localeCompare(locOf(b)) || a.name.localeCompare(b.name),
+  updated: (a, b) => new Date(a.updated_at) - new Date(b.updated_at),
+};
+
+// modo lista: uma tabela só, com a pasta em coluna própria
+function boardTable(list) {
+  const { key, dir } = view.sort;
+  const head = (id, label) => `
+    <button type="button" class="boards-th ${id} ${key === id ? "active" : ""}" data-sort="${id}" aria-label="${t("boards.sortBy", { column: label })}" aria-pressed="${key === id}">
+      ${label}${key === id ? `<span class="boards-sort ${dir < 0 ? "desc" : ""}">${icon("chevron-up", 13)}</span>` : ""}</button>`;
+  const row = (b) => `
+    <button class="boards-tr" type="button" data-board="${b.id}">
+      <span class="boards-td name"><span class="board-row-icon">${icon("square-kanban", 16)}</span><span class="board-row-name" title="${escHtml(b.name)}">${escHtml(b.name)}</span></span>
+      <span class="boards-td folder" title="${locLabel(b)}">${locLabel(b)}</span>
+      <span class="boards-td cards">${boardStats(b)}</span>
+      <span class="boards-td desc" title="${escHtml(b.description || "")}">${escHtml(b.description || "—")}</span>
+      <span class="boards-td updated">${fmtAgo(b.updated_at)}</span>
     </button>`;
+  return `
+    <div class="boards-table">
+      <div class="boards-thead">
+        ${head("name", t("boards.board"))}${head("folder", t("boards.folder"))}
+        <span class="boards-th cards">${t("boards.cards")}</span><span class="boards-th desc">${t("boards.description")}</span>
+        ${head("updated", t("boards.updated"))}
+      </div>
+      ${[...list].sort((a, b) => dir * SORTS[key](a, b)).map(row).join("")}
+    </div>`;
+}
+
+// modo quadrados: um cartão por quadro
+function boardGrid(list) {
+  const tile = (b) => `
+    <button class="board-tile" type="button" data-board="${b.id}">
+      <span class="board-tile-top"><span class="board-row-icon">${icon("square-kanban", 16)}</span><span class="board-tile-when">${fmtAgo(b.updated_at)}</span></span>
+      <span class="board-row-name" title="${escHtml(b.name)}">${escHtml(b.name)}</span>
+      <span class="board-tile-folder" title="${locLabel(b)}">${icon("folder", 12)}<span>${locLabel(b)}</span></span>
+      <span class="board-tile-desc" title="${escHtml(b.description || "")}">${escHtml(b.description || "")}</span>
+      ${boardStats(b)}
+    </button>`;
+  return `<div class="boards-grid">${[...list].sort(SORTS.folder).map(tile).join("")}</div>`;
 }
 
 function openNewBoard(tree) {
@@ -318,6 +371,19 @@ function claimInfo(c) {
   return `<span class="kb-claim ${c.claim || "done"}" title="${escHtml(raw)}">${who.ava}<span>${escHtml(who.name)}</span><span class="muted">· ${label}</span></span>`;
 }
 
+// CI do cartão é texto livre (GitHub/GitLab, agente ou pessoa): cor só para o que dá para reconhecer
+function ciBadge(ci) {
+  if (!ci) return "";
+  const [name, tone] = /^(verde|success|passed|green|ok)\b/i.test(ci)
+    ? ["check", "ok"]
+    : /^(vermelho|fail|red|falh|rojo)/i.test(ci)
+      ? ["x", "danger"]
+      : /^(rodando|running|pending)/i.test(ci)
+        ? ["refresh-cw", ""]
+        : ["activity", ""];
+  return `<span class="kb-meta ${tone}" title="CI: ${escHtml(ci)}" aria-label="CI: ${escHtml(ci)}">${icon(name, 12)}</span>`;
+}
+
 function cardHtml(c) {
   const [done, total] = (c.progress || "0/0").split("/").map(Number);
   const overdue = c.due && c.role !== "done" && c.due < new Date().toISOString().slice(0, 10);
@@ -330,11 +396,12 @@ function cardHtml(c) {
       ${total ? `<div class="kb-progress"><i style="width:${(done / total) * 100}%"></i></div>` : ""}
       ${c.branch || c.worktree ? `<div class="kb-work">${icon("git-branch", 12)}<span>${escHtml(c.branch || c.worktree)}</span></div>` : ""}
       ${
-        c.claim || c.worked_by || c.mr_url || c.due || total
+        c.claim || c.worked_by || c.mr_url || c.ci || c.due || total
           ? `<div class="kb-card-foot">
         ${claimInfo(c)}
         <span class="grow"></span>
         ${c.mr_url ? `<span class="kb-meta" title="MR">${icon("git-pull-request-arrow", 12)}</span>` : ""}
+        ${ciBadge(c.ci)}
         ${c.due ? `<span class="kb-meta ${overdue ? "danger" : ""}">${icon("calendar", 12)}${escHtml(new Date(c.due + "T12:00").toLocaleDateString(undefined, { day: "2-digit", month: "short" }))}</span>` : ""}
         ${total ? `<span class="kb-meta">${icon("list-checks", 12)}${done}/${total}</span>` : ""}
       </div>`
@@ -599,6 +666,12 @@ const KIND_ICON = { card: "square-kanban", claim: "lock-open", item: "list-check
 const SHOWN_CHANGES = new Set(["title", "column", "due_date", "labels", "assignee", "blocked", "branch", "worktree", "mr_url", "ci_status", "repo", "name", "role", "folder_path", "item", "claimed_by"]);
 const agentNames = new Map(); // slug → nome (carregado ao abrir o cartão)
 
+const providerName = (prov) => ({ github: "GitHub", gitlab: "GitLab", clickup: "ClickUp" })[prov] || prov.charAt(0).toUpperCase() + prov.slice(1);
+const providerLogo = (prov) =>
+  prov === "trello"
+    ? `<span class="int-logo trello sm" aria-hidden="true"><span></span><span></span></span>`
+    : `<span class="int-logo brand sm" aria-hidden="true"><img src="static/logos/${escHtml(prov)}.svg" alt="" /></span>`;
+
 // quem fez, legível: agente pelo nome com o avatar dele, pessoa pelo usuário, integração pelo logo
 function actorView(actor) {
   if (!actor || actor === "system") return { name: t("boards.system"), ava: `<span class="avatar xs sys">${icon("clock", 11)}</span>` };
@@ -608,8 +681,7 @@ function actorView(actor) {
   }
   if (actor.startsWith("integration:")) {
     const prov = actor.slice(12);
-    const name = prov.charAt(0).toUpperCase() + prov.slice(1);
-    return { name, ava: prov === "trello" ? `<span class="int-logo trello sm" aria-hidden="true"><span></span><span></span></span>` : `<span class="avatar xs">${escHtml(name[0])}</span>` };
+    return { name: providerName(prov), ava: providerLogo(prov) };
   }
   const name = actor.replace(/^(dash|key):/, "");
   return { name, ava: `<span class="avatar xs">${escHtml(name.slice(0, 1).toUpperCase())}</span>` };
@@ -1008,7 +1080,7 @@ function paintIntegration() {
   }
   const state = it.last_error ? "error" : it.mode === "mirror" ? (it.pending ? "pending" : "ok") : "import";
   const label = { error: t("boards.trello.error"), pending: t("boards.trello.pending", { count: it.pending }), ok: t("boards.trello.synced", { when: fmtAgo(it.last_sync_at) }), import: t("boards.trello.imported") }[state];
-  box.innerHTML = `<button class="int-chip ${state}" id="int-chip" title="${escHtml(it.last_error || "")}"><span class="int-logo trello sm" aria-hidden="true"><span></span><span></span></span><span>Trello · ${escHtml(label)}</span></button>`;
+  box.innerHTML = `<button class="int-chip ${state}" id="int-chip" title="${escHtml(it.last_error || "")}">${providerLogo(it.provider)}<span>${escHtml(providerName(it.provider))} · ${escHtml(label)}</span></button>`;
   document.getElementById("int-chip").addEventListener("click", (e) => integrationMenu(e.currentTarget, it));
 }
 
@@ -1018,9 +1090,9 @@ function integrationMenu(anchor, it) {
   menu.className = "kb-menu";
   menu.innerHTML = `
     ${it.last_error ? `<div class="form-error">${escHtml(it.last_error)}</div>` : ""}
-    ${it.external_url ? `<a class="btn sm ghost" href="${escHtml(it.external_url)}" target="_blank" rel="noopener noreferrer">${icon("external-link", 14)}<span>${t("boards.trello.open")}</span></a>` : ""}
+    ${it.external_url ? `<a class="btn sm ghost" href="${escHtml(it.external_url)}" target="_blank" rel="noopener noreferrer">${icon("external-link", 14)}<span>${t("integrations.out.open", { name: providerName(it.provider) })}</span></a>` : ""}
     ${canEdit() && it.mode === "mirror" ? `<button class="btn sm ghost" data-act="sync">${icon("refresh-cw", 14)}<span>${t("boards.trello.syncNow")}</span></button>` : ""}
-    ${canEdit() && it.mode !== "mirror" ? `<button class="btn sm ghost" data-act="mirror">${icon("refresh-cw", 14)}<span>${t("boards.trello.mirror")}</span></button>` : ""}
+    ${canEdit() && it.provider === "trello" && it.mode !== "mirror" ? `<button class="btn sm ghost" data-act="mirror">${icon("refresh-cw", 14)}<span>${t("boards.trello.mirror")}</span></button>` : ""}
     ${canEdit() && it.mode === "mirror" ? `<button class="btn sm ghost danger-text" data-act="stop">${icon("ban", 14)}<span>${t("boards.trello.stop")}</span></button>` : ""}`;
   document.body.appendChild(menu);
   loadIcons(menu);

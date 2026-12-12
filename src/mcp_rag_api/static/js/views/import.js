@@ -6,6 +6,7 @@
 O upload inicia um job no servidor; o poll de 1 s alimenta a barra de progresso.
 Fechar o modal durante o import pergunta: continua em segundo plano (o poll segue
 silencioso e a árvore de notas é atualizada ao final) ou cancela o job.
+A tela Integrações (Notion, Confluence) abre o modal já no progresso: openImportProgress.
 Nomes de arquivo são dados não confiáveis: só saem com escHtml/textContent. */
 import { api } from "../api.js";
 import { t } from "../i18n.js";
@@ -22,7 +23,8 @@ let active = null;
 // destino do modo arquivos: <option>s e parser vêm da tela de notas (mesmos locais do "Nova nota")
 let target = null;
 
-/* opts: { locations: html dos <option> "coleção|pasta" (vazio = sem coleção), selected, parseLoc } */
+/* opts: { locations: html dos <option> "coleção|pasta" (vazio = sem coleção), selected, parseLoc,
+   vaultOnly: aberto pela tela Integrações, sem a escolha entre arquivos e vault } */
 async function openImportModal(opts = {}) {
   target = opts.locations ? opts : null;
   document.getElementById("obsidian-import-modal")?.remove();
@@ -41,7 +43,7 @@ async function openImportModal(opts = {}) {
     submitIcon: "folder-input",
     width: 640,
     body: `
-      <div class="scope-grid two">
+      <div class="scope-grid two ${opts.vaultOnly ? "hidden" : ""}">
         ${mode("files", "import.modeFiles", target ? "import.modeFilesDesc" : "import.modeFilesNoFolder", Boolean(target), !target)}
         ${mode("vault", "import.modeVault", "import.modeVaultDesc", !target)}
       </div>
@@ -67,6 +69,38 @@ async function openImportModal(opts = {}) {
       modal.querySelectorAll("[data-import-mode]").forEach((el) => el.classList.toggle("hidden", el.dataset.importMode !== current));
     }),
   );
+  bindClose(modal);
+  modal.classList.remove("hidden");
+}
+
+// importação já iniciada por outra tela: só o progresso
+async function openImportProgress(jobId, kind = "pages") {
+  document.getElementById("obsidian-import-modal")?.remove();
+  const holder = document.createElement("div");
+  holder.innerHTML = modalShell({
+    id: "obsidian-import",
+    iconName: "folder-input",
+    title: t("import.title"),
+    submitLabel: t("import.start"),
+    submitIcon: "folder-input",
+    width: 640,
+    body: "",
+  });
+  document.body.appendChild(holder.firstElementChild);
+  const modal = document.getElementById("obsidian-import-modal");
+  bindClose(modal);
+  track(modal, jobId, kind);
+  await loadIcons(modal);
+  modal.classList.remove("hidden");
+}
+
+function track(modal, jobId, kind = "pages") {
+  active = { jobId, kind, phase: "running", timer: null, fails: 0, doneEmitted: false };
+  renderProgressShell(modal);
+  schedulePoll(150); // primeiro poll quase imediato (o job já existe no servidor)
+}
+
+function bindClose(modal) {
   // fechamento manual (bindModal não tem gancho de "antes de fechar"): durante o import
   // o ×/Esc/clique fora pergunta se continua em segundo plano ou cancela
   modal.querySelectorAll("[data-close-modal]").forEach((b) => b.addEventListener("click", () => void closeRequested()));
@@ -74,7 +108,6 @@ async function openImportModal(opts = {}) {
     if (e.target === modal) void closeRequested();
   });
   document.addEventListener("keydown", onEsc);
-  modal.classList.remove("hidden");
 }
 
 /* ---------------------------------------------------------------- área de soltar (plan-web-36) */
@@ -264,9 +297,7 @@ async function onStart(e) {
   submit.disabled = true;
   try {
     const started = await api.upload(upload.path, upload.form);
-    active = { jobId: started.job_id, phase: "running", timer: null, fails: 0, doneEmitted: false };
-    renderProgressShell(modal);
-    schedulePoll(150); // primeiro poll quase imediato (o job já existe no servidor)
+    track(modal, started.job_id);
   } catch (err) {
     if (err.status === 409) await uiAlert(t("import.alreadyRunningTitle"), err.detail || t("import.alreadyRunningMsg"));
     else await uiError(t("import.startFailed"), err);
@@ -353,8 +384,8 @@ function updateProgress(snap) {
   modal.querySelector("#oi-count").textContent = t("import.progressCount", { done: snap.done, total: snap.total });
   const current = modal.querySelector("#oi-current");
   current.textContent = snap.current_file ? t("import.currentFile", { file: snap.current_file }) : "";
-  modal.querySelector("#oi-notes").textContent = t("import.counterNotes", { count: snap.notes });
-  modal.querySelector("#oi-collections").textContent = t("import.counterCollections", { count: snap.collections });
+  modal.querySelector("#oi-notes").textContent = t(active.kind === "tasks" ? "import.counterCards" : "import.counterNotes", { count: snap.notes });
+  modal.querySelector("#oi-collections").textContent = t(active.kind === "tasks" ? "import.counterBoards" : "import.counterCollections", { count: snap.collections });
   modal.querySelector("#oi-errors-count").textContent = t("import.counterErrors", { count: snap.errors.length });
   renderErrors(modal, snap.errors);
 }
@@ -371,12 +402,13 @@ function renderFinished(snap, pollError = null) {
   const body = [];
   if (snap) {
     body.push(
-      `<p class="muted">${t("import.doneSummary", {
+      `<p class="muted">${t(active?.kind === "tasks" ? "import.doneCards" : "import.doneSummary", {
         notes: snap.notes,
         collections: snap.collections,
         errors: snap.errors.length,
       })}</p>`,
     );
+    if (snap.skipped) body.push(`<p class="muted">${t(active?.kind === "tasks" ? "import.skippedCards" : "import.skipped", { count: snap.skipped })}</p>`);
   } else {
     body.push(`<p class="muted">${pollError ? t("import.progressLostMsg") : t("import.goneMsg")}</p>`);
   }
@@ -420,4 +452,4 @@ async function cancelJob() {
   }
 }
 
-export { setDropImport, openImportModal };
+export { setDropImport, openImportModal, openImportProgress };

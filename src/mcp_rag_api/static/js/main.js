@@ -2,7 +2,7 @@
 import { api } from "./api.js";
 import { syncFavicon } from "./brand.js";
 import { t } from "./i18n.js";
-import { icon, loadIcons } from "./icons.js";
+import { icon, loadIcons, preloadErrorIcons } from "./icons.js";
 import { brandLogo, enhancePasswordFields } from "./ui.js";
 import { mfaStepHtml, bindMfaStep } from "./mfa-step.js";
 import { state, store } from "./state.js";
@@ -31,7 +31,12 @@ function renderLogin(message = "") {
   const form = document.getElementById("login-form");
   const error = document.getElementById("login-error");
   error.textContent = message;
-  const enter = (user) => {
+  const enter = async (user) => {
+    // admin entrando num servidor ainda sem embeddings: termina a configuração no assistente
+    if (user.role === "admin" && (await setupPending(user))) {
+      location.replace("/setup");
+      return;
+    }
     state.user = user;
     renderShell();
     renderScreen();
@@ -47,7 +52,7 @@ function renderLogin(message = "") {
       if (result.mfa_required) renderMfaStep(result.mfa_token, enter);
       else enter(result);
     } catch (err) {
-      error.textContent = err.status === 401 ? t("login.invalid") : err.status === 429 ? err.detail : t("login.failed");
+      error.textContent = err.status === 401 ? t("login.invalid") : err.status === 429 ? err.detail : err.status === 0 || err.status >= 500 ? err.message : t("login.failed");
       error.classList.remove("hidden");
     }
   });
@@ -110,13 +115,30 @@ new MutationObserver((mutations) => {
 
 /* ---------------------------------------------------------------- boot */
 
+preloadErrorIcons();
 syncFavicon(); // ícone da aba na cor do tema aplicado pelo boot.js
+
+// primeira execução (plan-web-43): sem admin, ou admin sem embeddings, o assistente /setup assume
+async function setupPending(user) {
+  try {
+    const r = await fetch("/setup/api/status", { cache: "no-store" });
+    if (!r.ok) return false;
+    const status = await r.json();
+    return status.needs_admin || (user?.role === "admin" && !status.embeddings_configured);
+  } catch {
+    return false;
+  }
+}
 
 (async function boot() {
   try {
     state.user = await api.get("/auth/me");
   } catch {
     state.user = null;
+  }
+  if ((!state.user || state.user.role === "admin") && (await setupPending(state.user))) {
+    location.replace("/setup");
+    return;
   }
   if (!state.user) {
     renderLogin();

@@ -7,6 +7,7 @@ agente não bloqueia uma pessoa (core: _guard), e "Liberar" força a liberação
 import csv
 import io
 import uuid
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query
@@ -14,9 +15,27 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from .config import get_settings
-from .core import boards, integrations, trello, usage
+from .core import (
+    boards,
+    calendar_feed,
+    git_events,
+    integrations,
+    outgoing,
+    page_import,
+    sentry_events,
+    task_import,
+    trello,
+    usage,
+)
 from .core.dash_auth import DashUser
-from .dashboard_api import current_user, require_admin, require_csrf_header, require_editor
+from .dashboard_api import (
+    _ensure_no_active_import,
+    _start_import,
+    current_user,
+    require_admin,
+    require_csrf_header,
+    require_editor,
+)
 from .db import pool
 from .security import Principal
 
@@ -142,6 +161,162 @@ async def list_integrations(user: DashUser = Depends(current_user)) -> dict:
 @router.post("/integrations/trello")
 async def connect_trello(body: TrelloConnectIn, user: DashUser = Depends(require_admin)) -> dict:
     return await trello.connect(_admin(user), body.key, body.token, body.secret)
+
+
+class NoticesIn(BaseModel):
+    events: list[str]
+    collection_id: str | None = None
+
+
+class OutgoingConnectIn(NoticesIn):
+    url: str = Field(default="", max_length=2000)
+    token: str = Field(default="", max_length=200)
+    chat_id: str = Field(default="", max_length=100)
+    host: str = Field(default="", max_length=200)
+    port: int = 587
+    user: str = Field(default="", max_length=254)
+    password: str = Field(default="", max_length=500)
+    sender: str = Field(default="", max_length=254)
+    to: str = Field(default="", max_length=3000)
+
+
+@router.post("/integrations/outgoing/{provider}")
+async def connect_outgoing(provider: str, body: OutgoingConnectIn, user: DashUser = Depends(require_admin)) -> dict:
+    return await outgoing.connect(_admin(user), provider, **body.model_dump())
+
+
+@router.put("/integrations/{integration_id}/notices")
+async def update_notices(integration_id: str, body: NoticesIn, user: DashUser = Depends(require_admin)) -> dict:
+    return await outgoing.update_settings(_admin(user), integration_id, body.events, body.collection_id)
+
+
+class GitIn(BaseModel):
+    review: bool = False  # MR aberta: move para a coluna de revisão
+    done: bool = False  # MR mergeada: conclui o cartão
+
+
+@router.post("/integrations/git/{provider}")
+async def connect_git(provider: str, body: GitIn, user: DashUser = Depends(require_admin)) -> dict:
+    return await git_events.connect(_admin(user), provider, body.review, body.done)
+
+
+@router.put("/integrations/{integration_id}/git")
+async def update_git(integration_id: str, body: GitIn, user: DashUser = Depends(require_admin)) -> dict:
+    return await git_events.update_settings(_admin(user), integration_id, body.review, body.done)
+
+
+class CalendarIn(BaseModel):
+    collection_id: str | None = None
+
+
+@router.post("/integrations/calendar")
+async def connect_calendar(body: CalendarIn, user: DashUser = Depends(require_admin)) -> dict:
+    return await calendar_feed.connect(_admin(user), body.collection_id)
+
+
+@router.put("/integrations/{integration_id}/calendar")
+async def update_calendar(integration_id: str, body: CalendarIn, user: DashUser = Depends(require_admin)) -> dict:
+    return await calendar_feed.update_settings(_admin(user), integration_id, body.collection_id)
+
+
+class SentryIn(BaseModel):
+    board_id: str
+    follow: bool = True  # resolvido no Sentry conclui o cartão; se o erro voltar, ele reabre
+
+
+class SentryConnectIn(SentryIn):
+    secret: str = Field(max_length=300)
+
+
+@router.post("/integrations/sentry")
+async def connect_sentry(body: SentryConnectIn, user: DashUser = Depends(require_admin)) -> dict:
+    return await sentry_events.connect(_admin(user), body.secret, body.board_id, body.follow)
+
+
+@router.put("/integrations/{integration_id}/sentry")
+async def update_sentry(integration_id: str, body: SentryIn, user: DashUser = Depends(require_admin)) -> dict:
+    return await sentry_events.update_settings(_admin(user), integration_id, body.board_id, body.follow)
+
+
+class TokenConnectIn(BaseModel):
+    token: str = Field(max_length=1000)
+    site: str = Field(default="", max_length=300)
+    email: str = Field(default="", max_length=200)
+
+
+class PagesConnectIn(TokenConnectIn):
+    token: str = Field(default="", max_length=10000)  # a chave do Google é um arquivo JSON
+    tenant: str = Field(default="", max_length=200)
+    client_id: str = Field(default="", max_length=200)
+    secret: str = Field(default="", max_length=1000)
+
+
+class PagesImportIn(BaseModel):
+    collection: str
+    spaces: list[str] = Field(default=[], max_length=500)
+    links: list[str] = Field(default=[], max_length=50)
+
+
+@router.post("/integrations/pages/{provider}")
+async def connect_pages(provider: str, body: PagesConnectIn, user: DashUser = Depends(require_admin)) -> dict:
+    return await page_import.connect(_admin(user), provider, **body.model_dump())
+
+
+@router.get("/integrations/{integration_id}/spaces")
+async def list_spaces(integration_id: str, user: DashUser = Depends(require_admin)) -> list[dict]:
+    return await page_import.spaces(_p(user), integration_id)
+
+
+@router.post("/integrations/{integration_id}/import")
+async def import_pages(integration_id: str, body: PagesImportIn, user: DashUser = Depends(require_admin)) -> dict:
+    """Lista as páginas e começa a importação em segundo plano (mesmo progresso da importação de arquivos)."""
+    _ensure_no_active_import(user)
+    writer = _p(user)
+    plan = await page_import.plan_import(writer, integration_id, body.collection, body.spaces, body.links)
+    _ensure_no_active_import(user)  # a listagem demora: outra importação pode ter começado
+
+    async def handle(page: page_import.Page) -> str | None:
+        return plan.collection if await page_import.import_page(writer, plan, page) else None
+
+    return _start_import(user, plan.pages, lambda page: page.title, handle)
+
+
+class TasksImportIn(BaseModel):
+    collection: str
+    projects: list[str] = Field(default=[], max_length=100)
+
+
+@router.post("/integrations/tasks/{provider}")
+async def connect_tasks(provider: str, body: TokenConnectIn, user: DashUser = Depends(require_admin)) -> dict:
+    return await task_import.connect(_admin(user), provider, **body.model_dump())
+
+
+@router.get("/integrations/{integration_id}/projects")
+async def list_projects(integration_id: str, user: DashUser = Depends(require_admin)) -> list[dict]:
+    return await task_import.projects(_p(user), integration_id)
+
+
+@router.post("/integrations/{integration_id}/import-tasks")
+async def import_tasks(integration_id: str, body: TasksImportIn, user: DashUser = Depends(require_admin)) -> dict:
+    """Prepara os quadros e começa a gravar os cartões em segundo plano."""
+    _ensure_no_active_import(user)
+    writer, started = _p(user), datetime.now(UTC)
+    plan = await task_import.plan_import(writer, integration_id, body.collection, body.projects)
+    _ensure_no_active_import(user)
+
+    async def handle(task: task_import.Task) -> str | None:
+        try:
+            return task.board if await task_import.import_task(writer, plan, task) else None
+        finally:
+            if task is plan.tasks[-1]:
+                await task_import.finished(plan, started)
+
+    return _start_import(user, plan.tasks, lambda task: f"{task.key} {task.title}".strip(), handle)
+
+
+@router.post("/integrations/{integration_id}/test")
+async def test_outgoing(integration_id: str, user: DashUser = Depends(require_admin)) -> dict:
+    return await outgoing.test(_admin(user), integration_id)
 
 
 @router.delete("/integrations/{integration_id}")

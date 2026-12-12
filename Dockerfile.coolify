@@ -57,13 +57,18 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 # OCR de PDF escaneado (plan-web-29): tesseract com português e inglês (~40 MB).
 # Outros idiomas: acrescente tesseract-ocr-<código> e ajuste OCR_LANGUAGES.
+# curl: o health check do Coolify roda dentro do container e precisa dele.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-por tesseract-ocr-eng \
+    && apt-get install -y --no-install-recommends curl tesseract-ocr tesseract-ocr-por tesseract-ocr-eng \
     && rm -rf /var/lib/apt/lists/*
 
 # Criar usuário não-root
 RUN groupadd -g 1000 appuser \
     && useradd -u 1000 -g appuser -s /bin/bash -m appuser
+
+# Destino do volume de dados (CONCILIUM_DATA_DIR, plan-web-43): o volume nomeado herda o dono daqui.
+# A imagem não define CONCILIUM_DATA_DIR: chave gerada em disco efêmero se perderia no redeploy.
+RUN mkdir -p /data && chown appuser:appuser /data
 
 WORKDIR /app
 

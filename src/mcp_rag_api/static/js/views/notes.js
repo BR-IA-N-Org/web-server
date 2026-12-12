@@ -3,7 +3,7 @@ import { api } from "../api.js";
 import { t, locale } from "../i18n.js";
 import { currentTheme } from "../theme.js";
 import { icon, loadIcons } from "../icons.js";
-import { escHtml, sanitizeNoteHtml, fmtDate, fmtAgo, modalShell, bindModal, uiDialog, uiConfirm, uiAlert, uiError } from "../ui.js";
+import { escHtml, sanitizeNoteHtml, fmtDate, fmtAgo, modalShell, bindModal, uiDialog, uiConfirm, uiAlert, uiError, showLoadError } from "../ui.js";
 import { state, colorFor, store } from "../state.js";
 import { on } from "../events.js";
 import { openConnectModal } from "./docpanel.js";
@@ -101,7 +101,13 @@ async function renderNotesScreen(main, openId) {
     }
   });
   document.addEventListener("keydown", notesKeys);
-  await loadNotesTree();
+  try {
+    await loadNotesTree();
+  } catch (err) {
+    showNoteView(true); // no celular só uma das colunas aparece: a do aviso
+    showLoadError(document.getElementById("note-main"), { title: t("notes.loadFailed"), err, retry: () => renderNotesScreen(main, openId) });
+    return;
+  }
   const target = openId || store.get("concilium:last-note");
   const exists = notes.tree.notes.some((n) => n.id === target);
   if (exists) await openNote(target);
@@ -480,7 +486,7 @@ function renderNoteMeta() {
 function renderVersionLine() {
   const n = notes.current;
   const box = document.getElementById("note-version");
-  if (box) box.textContent = t("notes.versionLine", { version: n.version, ago: fmtAgo(n.updated_at) }) + (n.updated_by ? t("notes.versionBy", { name: n.updated_by.replace(/^dash:/, "") }) : "");
+  if (box) box.textContent = t("notes.versionLine", { version: n.version, ago: fmtAgo(n.updated_at) }) + (n.updated_by ? t("notes.versionBy", { name: n.updated_by.replace(/^(dash|integration):/, "") }) : "");
 }
 
 function renderTags() {
